@@ -1,48 +1,85 @@
 # step4_evaluate.py 评估四个模型生成的笑话，选出最幽默的一个
+import argparse
+import json
+import os
+import random
+import re
+import time
+
 import dashscope
 from dashscope import Generation
-import json
-import time
-import re
 
-# 设置DashScope API密钥
-dashscope.api_key = ""
+DEFAULT_MODELS = [
+    "qwen-max",
+    "deepseek-v3.2",
+    "kimi-k2-thinking",
+    "glm-4.7",
+]
+
+
+def configure_dashscope(api_key=None):
+    """配置并校验 DashScope API Key"""
+    resolved_key = api_key or os.getenv("DASHSCOPE_API_KEY", "")
+    if not resolved_key:
+        raise ValueError(
+            "未检测到 DashScope API Key，请设置环境变量 DASHSCOPE_API_KEY 或通过 --api-key 传入。"
+        )
+    dashscope.api_key = resolved_key
+
+
+def save_json(data, file_path):
+    """确保父目录存在并保存 JSON 文件"""
+    parent_dir = os.path.dirname(os.path.abspath(file_path))
+    os.makedirs(parent_dir, exist_ok=True)
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
 
 def parse_json_response(content):
     """
-    解析API返回的JSON内容，支持markdown格式
-    参考error_transform.py的处理方式
-    :param content: API返回的原始内容
-    :return: 解析后的JSON对象
+    解析 API 返回的 JSON 内容，兼容 markdown 代码块及前后额外说明文本。
     """
-    try:
-        # 首先尝试直接解析JSON
-        return json.loads(content)
-    except json.JSONDecodeError:
-        # 如果失败，尝试移除markdown代码块标记
-        try:
-            cleaned = content.strip()
-            # 移除markdown代码块标记（```json 和 ```）
-            cleaned = re.sub(r'^```json\s*', '', cleaned)
-            cleaned = re.sub(r'\s*```$', '', cleaned)
-            
-            # 再次尝试解析
-            return json.loads(cleaned)
-        except json.JSONDecodeError as e:
-            # 如果仍然失败，返回错误信息
-            raise json.JSONDecodeError(f"JSON解析失败: {e.msg}", e.doc, e.pos)
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("模型返回内容为空")
 
-def evaluate_jokes_news(news_id, news_headline, four_jokes, evaluator_model="qwen-max"):
+    try:
+        parsed = json.loads(content)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    cleaned = content.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if match:
+        parsed = json.loads(match.group(0))
+        if isinstance(parsed, dict):
+            return parsed
+
+    raise json.JSONDecodeError("无法从返回文本中解析有效JSON对象", content, 0)
+
+
+def evaluate_jokes_news(
+    news_id,
+    news_headline,
+    four_jokes,
+    evaluator_model="qwen-max",
+    rng=None,
+    max_retries=3,
+    retry_delay=2,
+):
     """
     评估基于新闻标题生成的笑话
-    :param news_id: 新闻ID
-    :param news_headline: 新闻标题
-    :param four_jokes: 包含4个笑话的字典，格式 {model_name: joke_text}
-    :param evaluator_model: 用于评估的模型名称
-    :return: 评估结果的JSON对象
     """
-    
-    # 构建系统提示（新闻类型）
     system_prompt = """你是一位专业的幽默评审专家，精通中文笑话的鉴赏与评估。
 
 你的任务是：
@@ -85,15 +122,16 @@ def evaluate_jokes_news(news_id, news_headline, four_jokes, evaluator_model="qwe
   "reason": "选择该笑话的理由（需说明在趣味性、创意性等维度的突出表现，100字以内）"
 }"""
 
-    # 构建用户提示（隐藏模型来源，确保评估公正性）
+    # 构建用户提示（隐藏模型来源并随机打乱候选顺序，确保评估公正性）
+    joke_items = list(four_jokes.items())
+    (rng or random).shuffle(joke_items)
     jokes_text = ""
     model_mapping = {}  # 用于映射 model1/2/3/4 到实际模型名
-    for idx, (model_name, joke) in enumerate(four_jokes.items(), 1):
+    for idx, (model_name, joke) in enumerate(joke_items, 1):
         model_key = f"model{idx}"
         model_mapping[model_key] = model_name
-        # 不显示模型名称，避免评估偏见
         jokes_text += f"\n【笑话{idx}】\n{joke}\n"
-    
+
     user_prompt = f"""新闻标题：{news_headline}
 
 请评估以下4个笑话：
@@ -101,25 +139,35 @@ def evaluate_jokes_news(news_id, news_headline, four_jokes, evaluator_model="qwe
 
 请按照系统提示的格式输出评估结果。"""
 
-    return _call_evaluation_api(news_id, system_prompt, user_prompt, model_mapping, evaluator_model)
+    return _call_evaluation_api(
+        news_id,
+        system_prompt,
+        user_prompt,
+        model_mapping,
+        evaluator_model,
+        max_retries=max_retries,
+        retry_delay=retry_delay,
+    )
 
-def evaluate_jokes_keywords(news_id, keyword1, keyword2, four_jokes, evaluator_model="qwen-max"):
+
+def evaluate_jokes_keywords(
+    news_id,
+    keyword1,
+    keyword2,
+    four_jokes,
+    evaluator_model="qwen-max",
+    rng=None,
+    max_retries=3,
+    retry_delay=2,
+):
     """
     评估基于关键词生成的笑话
-    :param news_id: 数据ID
-    :param keyword1: 关键词1
-    :param keyword2: 关键词2
-    :param four_jokes: 包含4个笑话的字典，格式 {model_name: joke_text}
-    :param evaluator_model: 用于评估的模型名称
-    :return: 评估结果的JSON对象
     """
-    
-    # 构建系统提示（关键词类型）
     system_prompt = f"""你是一位专业的幽默评审专家，精通中文笑话的鉴赏与评估。
 
 你的任务是：
 1. 阅读两个关键词（"{keyword1}"和"{keyword2}"）以及4个不同模型生成的笑话
-2. 从以下八个维度综合评估每个笑话
+2. 从以下七个维度综合评估每个笑话
 3. 为每个笑话给出简短的评价（80字以内）
 4. 最终选出你认为最幽默的一个笑话
 
@@ -141,33 +189,32 @@ def evaluate_jokes_keywords(news_id, keyword1, keyword2, four_jokes, evaluator_m
 
 5. **创意性**：评估笑话的原创性和新颖程度，包括构思是否巧妙、角度是否独特、是否有意想不到的转折或创新元素。
 
-6. **关键词覆盖度**（重要）：笑话中是否明确包含两个指定关键词"{keyword1}"和"{keyword2}"。如果缺少任一关键词，请在评价中明确指出并大幅降低评分。
+6. **相关性**（重要）：判断笑话是否明确包含两个指定关键词"{keyword1}"和"{keyword2}"，以及两个关键词在笑话中的结合是否自然巧妙、能否形成有趣的关联或冲突。如果缺少任一关键词，请在评价中明确指出并大幅降低评分。
 
-7. **关键词整合度**：两个关键词在笑话中的结合是否自然巧妙，是否形成有趣的关联或冲突。
-
-8. **流畅性**：语言表达是否通顺自然，逻辑结构是否清晰完整。
+7. **流畅性**：语言表达是否通顺自然，逻辑结构是否清晰完整。
 
 【严格遵守】输出必须是纯JSON格式，包含以下字段：
 {{
   "evaluations": {{
-    "model1": "对笑话1的综合评价（需涵盖可理解性、适当性、是否为笑话、趣味性、关键词覆盖等关键维度）",
+    "model1": "对笑话1的综合评价（需涵盖可理解性、适当性、是否为笑话、趣味性、相关性等关键维度）",
     "model2": "对笑话2的综合评价",
     "model3": "对笑话3的综合评价",
     "model4": "对笑话4的综合评价"
   }},
   "best_joke": "最幽默的模型名称(model1/model2/model3/model4)",
-  "reason": "选择该笑话的理由（需说明在趣味性、创意性、关键词整合等维度的突出表现，100字以内）"
+  "reason": "选择该笑话的理由（需说明在趣味性、创意性、相关性等维度的突出表现，100字以内）"
 }}"""
 
-    # 构建用户提示（隐藏模型来源，确保评估公正性）
+    # 构建用户提示（隐藏模型来源并随机打乱候选顺序，确保评估公正性）
+    joke_items = list(four_jokes.items())
+    (rng or random).shuffle(joke_items)
     jokes_text = ""
     model_mapping = {}  # 用于映射 model1/2/3/4 到实际模型名
-    for idx, (model_name, joke) in enumerate(four_jokes.items(), 1):
+    for idx, (model_name, joke) in enumerate(joke_items, 1):
         model_key = f"model{idx}"
         model_mapping[model_key] = model_name
-        # 不显示模型名称，避免评估偏见
         jokes_text += f"\n【笑话{idx}】\n{joke}\n"
-    
+
     user_prompt = f"""关键词1：{keyword1}
 关键词2：{keyword2}
 
@@ -176,239 +223,355 @@ def evaluate_jokes_keywords(news_id, keyword1, keyword2, four_jokes, evaluator_m
 
 请按照系统提示的格式输出评估结果。"""
 
-    return _call_evaluation_api(news_id, system_prompt, user_prompt, model_mapping, evaluator_model)
+    return _call_evaluation_api(
+        news_id,
+        system_prompt,
+        user_prompt,
+        model_mapping,
+        evaluator_model,
+        max_retries=max_retries,
+        retry_delay=retry_delay,
+    )
 
-def _call_evaluation_api(news_id, system_prompt, user_prompt, model_mapping, evaluator_model):
-    """
-    通用API调用函数，处理重试逻辑和结果映射
-    """
-    max_retries = 3
-    retry_delay = 2
-    
+
+def _call_evaluation_api(
+    news_id,
+    system_prompt,
+    user_prompt,
+    model_mapping,
+    evaluator_model,
+    max_retries=3,
+    retry_delay=2,
+):
+    """通用 API 调用函数，处理重试逻辑、字段嵌套容错和匿名键反向映射"""
+    valid_actual_models = set(model_mapping.values())
+
     for attempt in range(max_retries):
         try:
-            # 调用API
             response = Generation.call(
                 model=evaluator_model,
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
+                    {"role": "user", "content": user_prompt},
                 ],
                 extra_body={"enable_thinking": True},
                 result_format="message",
                 temperature=0.7,  # 适中的温度，保持评估的一致性
-                top_p=0.9
+                top_p=0.9,
             )
-            
-            # 解析API响应
-            if response.status_code == 200:
-                content = response.output.choices[0].message.content
-                try:
-                    # 使用增强的JSON解析函数，支持markdown格式
-                    result = parse_json_response(content)
-                    
-                    # 将model1/2/3/4映射回实际模型名
-                    if 'best_joke' in result:
-                        best_model_key = result['best_joke']
-                        result['best_joke'] = model_mapping.get(best_model_key, best_model_key)
-                    
-                    # 重新映射evaluations字段
-                    if 'evaluations' in result:
-                        new_evaluations = {}
-                        for model_key, evaluation in result['evaluations'].items():
-                            actual_model = model_mapping.get(model_key, model_key)
-                            new_evaluations[actual_model] = evaluation
-                        result['evaluations'] = new_evaluations
-                    
-                    return result
-                    
-                except json.JSONDecodeError as json_error:
-                    if attempt < max_retries - 1:
-                        print(f"[{news_id}] JSON解析失败 (尝试 {attempt + 1}/{max_retries}): {str(json_error)}")
-                        time.sleep(retry_delay)
-                        continue
-                    else:
-                        print(f"[{news_id}] JSON解析失败，已达最大重试次数")
-                        return {
-                            "error": "JSON解析失败",
-                            "raw_response": content,
-                            "attempts": max_retries
-                        }
-            else:
+
+            if response.status_code != 200:
                 if attempt < max_retries - 1:
-                    print(f"[{news_id}] API调用失败 (尝试 {attempt + 1}/{max_retries}): {response.code}")
-                    time.sleep(retry_delay)
+                    print(
+                        f"  [{news_id}] API调用失败 (尝试 {attempt + 1}/{max_retries}): {response.code}"
+                    )
+                    time.sleep(retry_delay * (attempt + 1))
                     continue
-                else:
-                    return {
-                        "error": f"API调用失败: {response.code}",
-                        "message": response.message,
-                        "attempts": max_retries
-                    }
-                    
+                return {
+                    "error": f"API调用失败: {response.code}",
+                    "message": response.message,
+                    "attempts": max_retries,
+                }
+
+            content = response.output.choices[0].message.content
+            try:
+                result = parse_json_response(content)
+
+                # 容错：若模型误将 best_joke / reason 嵌套在 evaluations 内，自动提到顶层
+                evaluations = result.get("evaluations")
+                if isinstance(evaluations, dict):
+                    if "best_joke" not in result and "best_joke" in evaluations:
+                        result["best_joke"] = evaluations.pop("best_joke")
+                    if "reason" not in result and "reason" in evaluations:
+                        result["reason"] = evaluations.pop("reason")
+
+                best_model_key = result.get("best_joke")
+                if not isinstance(best_model_key, str):
+                    raise ValueError("返回的 JSON 缺少有效的 best_joke 字段")
+
+                mapped_best = model_mapping.get(best_model_key.strip(), best_model_key.strip())
+                if mapped_best not in valid_actual_models:
+                    raise ValueError(f"best_joke 字段值非法: {best_model_key}")
+                result["best_joke"] = mapped_best
+
+                # 重新映射 evaluations 字段
+                if isinstance(evaluations, dict):
+                    new_evaluations = {}
+                    for model_key, evaluation in evaluations.items():
+                        actual_model = model_mapping.get(model_key, model_key)
+                        new_evaluations[actual_model] = evaluation
+                    result["evaluations"] = new_evaluations
+
+                # 记录随机化后的候选呈现顺序，便于审计位置偏差
+                result["presentation_order"] = [
+                    model_mapping[f"model{i}"] for i in range(1, len(model_mapping) + 1)
+                ]
+
+                return result
+
+            except (json.JSONDecodeError, ValueError) as parse_error:
+                if attempt < max_retries - 1:
+                    print(
+                        f"  [{news_id}] JSON解析/校验失败 (尝试 {attempt + 1}/{max_retries}): {parse_error}"
+                    )
+                    time.sleep(retry_delay * (attempt + 1))
+                    continue
+                print(f"  [{news_id}] JSON解析/校验失败，已达最大重试次数")
+                return {
+                    "error": f"JSON解析失败: {parse_error}",
+                    "raw_response": content,
+                    "attempts": max_retries,
+                }
+
         except Exception as e:
             if attempt < max_retries - 1:
-                print(f"[{news_id}] 处理异常 (尝试 {attempt + 1}/{max_retries}): {str(e)}")
-                time.sleep(retry_delay)
+                print(f"  [{news_id}] 处理异常 (尝试 {attempt + 1}/{max_retries}): {e}")
+                time.sleep(retry_delay * (attempt + 1))
                 continue
-            else:
-                return {
-                    "error": "处理异常",
-                    "details": str(e),
-                    "attempts": max_retries
-                }
+            return {
+                "error": "处理异常",
+                "details": str(e),
+                "attempts": max_retries,
+            }
+
 
 def load_jokes_from_files(file_paths):
     """
-    从多个文件中加载笑话数据（支持新闻标题和关键词两种类型）
-    :param file_paths: 文件路径字典 {model_name: file_path}
-    :return: 按news_id组织的笑话数据
+    从多个模型的 step3 输出文件中加载笑话数据（支持新闻标题和关键词两种类型）。
+    若缺少任一模型文件则直接报错提示先运行 step3.py。
     """
     jokes_by_id = {}
-    
+
     for model_name, file_path in file_paths.items():
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            
-            if isinstance(data, dict):
-                data = [data]
-            
-            for item in data:
-                news_id = item.get('id', '')
-                joke = item.get('joke_result', {}).get('joke', '')
-                news_headline = item.get('news_headline', '')
-                input_type = item.get('input_type', '')  # 获取输入类型
-                keyword1 = item.get('keyword1', '')
-                keyword2 = item.get('keyword2', '')
-                
-                if news_id not in jokes_by_id:
-                    jokes_by_id[news_id] = {
-                        'news_headline': news_headline,
-                        'input_type': input_type,
-                        'keyword1': keyword1,
-                        'keyword2': keyword2,
-                        'jokes': {}
-                    }
-                
-                jokes_by_id[news_id]['jokes'][model_name] = joke
-            
-            print(f"成功加载 {model_name} 的笑话数据")
-            
-        except Exception as e:
-            print(f"加载 {model_name} 数据失败: {e}")
-    
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(
+                f"找不到模型 {model_name} 的候选笑话文件: {file_path}，请先运行 step3.py 生成。"
+            )
+
+        with open(file_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        if isinstance(data, dict):
+            data = [data]
+
+        for item in data:
+            news_id = item.get("id", "")
+            joke = item.get("joke_result", {}).get("joke", "")
+            news_headline = item.get("news_headline", "")
+            input_type = item.get("input_type", "")
+            keyword1 = item.get("keyword1", "")
+            keyword2 = item.get("keyword2", "")
+
+            if news_id not in jokes_by_id:
+                jokes_by_id[news_id] = {
+                    "news_headline": news_headline,
+                    "input_type": input_type,
+                    "keyword1": keyword1,
+                    "keyword2": keyword2,
+                    "jokes": {},
+                }
+
+            jokes_by_id[news_id]["jokes"][model_name] = joke
+
+        print(f"成功加载 {model_name} 的笑话数据 ({file_path})")
+
     return jokes_by_id
 
-def evaluate_all_jokes(jokes_by_id, evaluator_models, output_file):
-    """
-    对所有笑话进行评估（支持新闻标题和关键词两种类型）
-    :param jokes_by_id: 按ID组织的笑话数据
-    :param evaluator_models: 评估模型列表
-    :param output_file: 输出文件路径
-    """
+
+def evaluate_all_jokes(
+    jokes_by_id,
+    evaluator_models,
+    output_file,
+    api_key=None,
+    seed=42,
+    max_retries=3,
+    retry_delay=2,
+    resume=False,
+):
+    """对所有候选笑话集合执行多模型匿名内部投票"""
+    configure_dashscope(api_key)
+    rng = random.Random(seed) if seed is not None else random.Random()
+
+    existing_by_id = {}
+    if resume and os.path.exists(output_file):
+        with open(output_file, "r", encoding="utf-8") as f:
+            existing_data = json.load(f)
+        for existing_item in existing_data:
+            item_id = existing_item.get("id", "")
+            if item_id:
+                existing_by_id[item_id] = existing_item
+        print(f"已启用断点续跑，从 {output_file} 加载 {len(existing_by_id)} 条历史记录")
+
     results = []
-    
-    for news_id, data in jokes_by_id.items():
-        print(f"\n正在评估 {news_id}...")
-        
-        input_type = data.get('input_type', '')
-        four_jokes = data['jokes']
-        
-        # 使用多个评估模型进行评估
+    total = len(jokes_by_id)
+
+    for idx, (news_id, data) in enumerate(jokes_by_id.items(), 1):
+        input_type = data.get("input_type", "")
+        four_jokes = data["jokes"]
+        valid_candidates = set(four_jokes.keys())
+
+        prev_evals = {}
+        if resume and news_id in existing_by_id:
+            prev_evals = existing_by_id[news_id].get("evaluations_by_model", {})
+
+        all_cached = resume and all(
+            isinstance(prev_evals.get(m), dict)
+            and prev_evals[m].get("best_joke") in valid_candidates
+            for m in evaluator_models
+        )
+        if all_cached:
+            results.append(existing_by_id[news_id])
+            print(f"[{idx}/{total}] {news_id} -> 全部模型已有有效投票，跳过")
+            continue
+
+        print(f"\n[{idx}/{total}] 正在评估 {news_id}（类型：{input_type}）...")
+
         evaluations_by_model = {}
-        
         for evaluator_model in evaluator_models:
-            print(f"  使用 {evaluator_model} 进行评估（类型：{input_type}）...")
-            
-            # 根据输入类型选择不同的评估函数
+            # 断点续跑时，单条内部已成功的评委结果直接复用，仅补跑缺失/失败评委
+            cached_eval = prev_evals.get(evaluator_model)
+            if (
+                resume
+                and isinstance(cached_eval, dict)
+                and cached_eval.get("best_joke") in valid_candidates
+            ):
+                evaluations_by_model[evaluator_model] = cached_eval
+                print(f"  {evaluator_model}: 复用已有投票 ({cached_eval['best_joke']})")
+                continue
+
+            print(f"  使用 {evaluator_model} 进行评估...")
             if input_type == "新闻标题":
-                news_headline = data['news_headline']
-                evaluation = evaluate_jokes_news(news_id, news_headline, four_jokes, evaluator_model)
+                evaluation = evaluate_jokes_news(
+                    news_id,
+                    data["news_headline"],
+                    four_jokes,
+                    evaluator_model,
+                    rng=rng,
+                    max_retries=max_retries,
+                    retry_delay=retry_delay,
+                )
             elif input_type == "关键词":
-                keyword1 = data['keyword1']
-                keyword2 = data['keyword2']
-                evaluation = evaluate_jokes_keywords(news_id, keyword1, keyword2, four_jokes, evaluator_model)
+                evaluation = evaluate_jokes_keywords(
+                    news_id,
+                    data["keyword1"],
+                    data["keyword2"],
+                    four_jokes,
+                    evaluator_model,
+                    rng=rng,
+                    max_retries=max_retries,
+                    retry_delay=retry_delay,
+                )
             else:
                 print(f"  未知的输入类型：{input_type}，跳过评估")
                 continue
-            
+
             evaluations_by_model[evaluator_model] = evaluation
             time.sleep(1)  # 避免请求过快
-        
-        # 统计每个笑话被选为最佳的次数
-        vote_count = {}
-        for model_name in four_jokes.keys():
-            vote_count[model_name] = 0
-        
-        for evaluator_model, evaluation in evaluations_by_model.items():
-            if 'best_joke' in evaluation:
-                best = evaluation['best_joke']
-                if best in vote_count:
-                    vote_count[best] += 1
-        
-        # 选出得票最多的笑话
+
+        # 统计每个候选模型得票
+        vote_count = {model_name: 0 for model_name in four_jokes.keys()}
+        for evaluation in evaluations_by_model.values():
+            best = evaluation.get("best_joke") if isinstance(evaluation, dict) else None
+            if best in vote_count:
+                vote_count[best] += 1
+
         final_best = max(vote_count, key=vote_count.get)
-        
+
         result = {
-            'id': news_id,
-            'input_type': input_type,
-            'news_headline': data.get('news_headline', ''),
-            'keyword1': data.get('keyword1', ''),
-            'keyword2': data.get('keyword2', ''),
-            'jokes': four_jokes,
-            'evaluations_by_model': evaluations_by_model,
-            'vote_count': vote_count,
-            'final_best_joke': final_best
+            "id": news_id,
+            "input_type": input_type,
+            "news_headline": data.get("news_headline", ""),
+            "keyword1": data.get("keyword1", ""),
+            "keyword2": data.get("keyword2", ""),
+            "jokes": four_jokes,
+            "evaluations_by_model": evaluations_by_model,
+            "vote_count": vote_count,
+            "final_best_joke": final_best,
         }
-        
+
         results.append(result)
-        
-        print(f"  评估完成，最幽默的笑话：{final_best} (得票: {vote_count[final_best]}/{len(evaluator_models)})")
-    
-    # 保存结果
-    with open(output_file, 'w', encoding='utf-8') as f:
-        json.dump(results, f, ensure_ascii=False, indent=2)
-    
+        if existing_by_id:
+            processed_ids = {entry.get("id", "") for entry in results}
+            checkpoint = results + [
+                v for k, v in existing_by_id.items() if k not in processed_ids
+            ]
+            save_json(checkpoint, output_file)
+        else:
+            save_json(results, output_file)
+        print(
+            f"  评估完成，当前最高得票：{final_best} (得票: {vote_count[final_best]}/{len(evaluator_models)})"
+        )
+
+    save_json(results, output_file)
     print(f"\n所有评估完成！结果已保存到 {output_file}")
-    
-    # 统计总体结果
-    print("\n=== 总体统计 ===")
+
+    print("\n=== 总体得票统计 ===")
     total_votes = {}
     for result in results:
-        for model_name, votes in result['vote_count'].items():
-            if model_name not in total_votes:
-                total_votes[model_name] = 0
-            total_votes[model_name] += votes
-    
+        for model_name, votes in result["vote_count"].items():
+            total_votes[model_name] = total_votes.get(model_name, 0) + votes
+
     for model_name, votes in sorted(total_votes.items(), key=lambda x: x[1], reverse=True):
         print(f"{model_name}: {votes} 票")
 
-# ================== 使用示例 ==================
-if __name__ == "__main__":
-    # 定义4个模型的输出文件路径
+
+def main():
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    parser = argparse.ArgumentParser(
+        description="Step 4: 多模型匿名随机顺序内部投票评估"
+    )
+    parser.add_argument(
+        "--input-dir",
+        default=os.path.join(base_dir, "output"),
+        help="step3 输出文件所在目录（默认读取 step3_{model}.json）",
+    )
+    parser.add_argument(
+        "--output",
+        default=os.path.join(base_dir, "output", "step4_evaluation_results.json"),
+        help="输出评估结果 JSON 文件路径",
+    )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=DEFAULT_MODELS,
+        help="参与生成和内部投票的模型列表（默认全部 4 个模型）",
+    )
+    parser.add_argument(
+        "--api-key", default=None, help="DashScope API Key（默认读取 DASHSCOPE_API_KEY）"
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="候选笑话随机打乱的随机种子（保证结果可复现）",
+    )
+    parser.add_argument("--max-retries", type=int, default=3, help="单次评估最大重试次数")
+    parser.add_argument("--retry-delay", type=int, default=2, help="基础重试间隔（秒）")
+    parser.add_argument(
+        "--resume", action="store_true", help="启用断点续跑，跳过已有有效投票的条目/评委"
+    )
+    args = parser.parse_args()
+
     file_paths = {
-        "qwen-max": "../output/step3_qwen-max-new.json",
-        "deepseek-v3.2": "../output/step3_deepseek-v3.2-new.json",
-        "kimi-k2-thinking": "../output/step3_kimi-k2-thinking-fixed.json",  # 使用修复后的文件
-        "glm-4.7": "../output/step3_glm-4.7-new.json"
+        model_name: os.path.join(args.input_dir, f"step3_{model_name}.json")
+        for model_name in args.models
     }
-    
-    # 加载所有笑话数据
+
     print("正在加载笑话数据...")
     jokes_by_id = load_jokes_from_files(file_paths)
-    print(f"共加载 {len(jokes_by_id)} 条新闻的笑话数据\n")
-    
-    # 定义评估模型（可以使用多个模型进行投票）
-    evaluator_models = [
-        "qwen-max",
-        "deepseek-v3.2",
-        "glm-4.7",
-        "kimi-k2-thinking"
-    ]
-    
-    # 输出文件
-    output_file = "../output/step4_evaluation_results.json"
-    
-    # 开始评估
-    evaluate_all_jokes(jokes_by_id, evaluator_models, output_file)
+    print(f"共加载 {len(jokes_by_id)} 条数据的候选笑话\n")
+
+    evaluate_all_jokes(
+        jokes_by_id=jokes_by_id,
+        evaluator_models=args.models,
+        output_file=args.output,
+        api_key=args.api_key,
+        seed=args.seed,
+        max_retries=args.max_retries,
+        retry_delay=args.retry_delay,
+        resume=args.resume,
+    )
+
+
+if __name__ == "__main__":
+    main()

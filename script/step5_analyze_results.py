@@ -8,7 +8,9 @@
 4. 统计各模型在不同 word_type 下的表现
 """
 
+import argparse
 import json
+import os
 from collections import defaultdict, Counter
 
 
@@ -49,20 +51,22 @@ def analyze_best_joke_model_frequency(data):
 
 def analyze_gpt_usage(data):
     """
-    统计 final_best_from_gpt 字段的分布情况
+    统计是否经过 GPT 外部仲裁的分布情况（兼容新版 used_gpt_arbitration 与旧版 gpt_reason 字段）
     
     Args:
         data: 评估结果数据列表
         
     Returns:
-        字典，包含 true 和 false 的计数
+        字典，包含 True（触发外部仲裁）和 False（首轮投票直通）的计数
     """
     gpt_counter = Counter()
     
     for item in data:
-        if 'final_best_from_gpt' in item:
-            gpt_usage = item['final_best_from_gpt']
-            gpt_counter[gpt_usage] += 1
+        if 'used_gpt_arbitration' in item:
+            used_gpt = bool(item['used_gpt_arbitration'])
+        else:
+            used_gpt = bool(item.get('gpt_reason'))
+        gpt_counter[used_gpt] += 1
     
     return dict(gpt_counter)
 
@@ -146,20 +150,20 @@ def print_gpt_usage_statistics(gpt_usage):
         gpt_usage: GPT使用情况字典
     """
     print("=" * 80)
-    print("统计任务 2: final_best_from_gpt 字段的分布情况")
+    print("统计任务 2: GPT 外部仲裁触发分布")
     print("=" * 80)
     print()
     
     total_count = sum(gpt_usage.values())
     
-    print(f"{'是否使用GPT':<30} {'次数':<15} {'占比':<15}")
+    print(f"{'决策来源':<30} {'次数':<15} {'占比':<15}")
     print("-" * 80)
     
     # 确保 True 和 False 都显示
     for status in [False, True]:
         count = gpt_usage.get(status, 0)
         percentage = (count / total_count * 100) if total_count > 0 else 0
-        status_label = "是 (GPT重评)" if status else "否 (原始评审)"
+        status_label = "是 (GPT外部仲裁)" if status else "否 (首轮投票直通)"
         print(f"{status_label:<30} {count:<15} {percentage:>6.2f}%")
     
     print("-" * 80)
@@ -211,8 +215,13 @@ def print_model_by_word_type_statistics(word_type_dist):
     print("=" * 80)
     print()
     
+    word_type_labels = {
+        "traditional": "繁体中文",
+        "simplified": "简体中文",
+        "mixed": "繁简混合",
+    }
     for word_type in sorted(word_type_dist.keys()):
-        word_type_label = "繁体中文" if word_type == "traditional" else "简体中文"
+        word_type_label = word_type_labels.get(word_type, word_type)
         print(f"文字类型: {word_type_label} ({word_type})")
         print("-" * 80)
         
@@ -236,8 +245,16 @@ def main():
     """
     主函数：执行完整的统计分析流程
     """
-    # 设置文件路径
-    file_path = r"d:\code\program\semeval2026\eval_part\output\step5_final_results.json"
+    # 设置文件路径（基于脚本所在目录的相对路径）
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    parser = argparse.ArgumentParser(description="分析 step5_final_results.json 的最终模型分布与外部仲裁统计")
+    parser.add_argument(
+        "--input",
+        default=os.path.join(base_dir, "output", "step5_final_results.json"),
+        help="step5 最终结果 JSON 文件路径",
+    )
+    args = parser.parse_args()
+    file_path = args.input
     
     print("开始读取数据文件...")
     try:

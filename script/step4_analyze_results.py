@@ -6,7 +6,9 @@
 2. 统计 vote_count 字段中各模型获得不同分数（1分、2分、3分、4分）的频次分布
 """
 
+import argparse
 import json
+import os
 from collections import defaultdict, Counter
 
 
@@ -227,8 +229,16 @@ def main():
     """
     主函数：执行完整的统计分析流程
     """
-    # 设置文件路径
-    file_path = r"d:\code\program\semeval2026\eval_part\output\step4_evaluation_results.json"
+    # 设置文件路径（基于脚本所在目录的相对路径）
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    parser = argparse.ArgumentParser(description="分析 step4_evaluation_results.json 的投票分布")
+    parser.add_argument(
+        "--input",
+        default=os.path.join(base_dir, "output", "step4_evaluation_results.json"),
+        help="step4 评估结果 JSON 文件路径",
+    )
+    args = parser.parse_args()
+    file_path = args.input
     
     print("开始读取数据文件...")
     try:

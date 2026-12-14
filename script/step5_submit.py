@@ -1,82 +1,78 @@
+# step5_submit.py 将最终选出的笑话导出为 SemEval 竞赛提交格式（TSV）
+import argparse
+import csv
 import json
 import os
-import csv
 import re
+
 from opencc import OpenCC
 
+
 def load_json(file_path):
-    """加载JSON文件"""
-    with open(file_path, 'r', encoding='utf-8') as f:
+    """加载 JSON 文件"""
+    with open(file_path, "r", encoding="utf-8") as f:
         return json.load(f)
 
+
 def save_tsv(data, file_path):
-    """保存为TSV文件"""
-    with open(file_path, 'w', encoding='utf-8', newline='') as f:
-        writer = csv.writer(f, delimiter='\t')
-        # 写入表头
-        writer.writerow(['id', 'text'])
-        # 写入数据
+    """确保父目录存在并保存为 TSV 文件"""
+    parent_dir = os.path.dirname(os.path.abspath(file_path))
+    os.makedirs(parent_dir, exist_ok=True)
+    with open(file_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f, delimiter="\t")
+        writer.writerow(["id", "text"])
         for item in data:
-            writer.writerow([item['id'], item['text']])
+            writer.writerow([item["id"], item["text"]])
+
+
 def remove_format_chars(text):
-    """删除文本中的换行符、回车符等格式符号"""
+    """删除文本中的换行符、回车符、制表符等格式符号"""
     if not text:
         return text
-    # 删除所有换行符、回车符、制表符等
-    text = text.replace('\n', '').replace('\r', '').replace('\t', '')
-    # 删除多余空格
-    text = re.sub(r'\s+', ' ', text)
+    text = text.replace("\n", "").replace("\r", "").replace("\t", "")
+    text = re.sub(r"\s+", " ", text)
     return text.strip()
 
-def convert_to_traditional(text):
-    """将文本转换为繁体中文"""
-    if not text:
-        return text
-    cc = OpenCC('s2t')  # Simplified to Traditional
-    return cc.convert(text)
 
 def extract_id_and_joke(step5_data):
-    """提取id和final_best_joke"""
+    """提取 id 和 final_best_joke，并按 word_type 处理繁体转换"""
+    cc = OpenCC("s2t")  # Simplified to Traditional
     results = []
     for item in step5_data:
-        # 获取笑话文本并清理格式
-        text = remove_format_chars(item.get('final_best_joke', ''))
-        
-        # 判断word_type是否为traditional，如果是则转换为繁体
-        word_type = item.get('word_type', '')
-        if word_type == 'traditional':
-            text = convert_to_traditional(text)
-        
-        result = {
-            'id': item.get('id', ''),
-            'text': text
-        }
-        results.append(result)
+        text = remove_format_chars(item.get("final_best_joke", ""))
+        if item.get("word_type", "") == "traditional" and text:
+            text = cc.convert(text)
+        results.append({"id": item.get("id", ""), "text": text})
     return results
 
-def main():
-    # 文件路径
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    step5_path = os.path.join(base_dir, 'output', 'step5_final_results.json')
-    output_path = os.path.join(base_dir, 'output', 'step5_submit.tsv')
-    
-    print("开始处理数据...")
-    print(f"读取step5_final_results.json: {step5_path}")
-    
-    # 加载数据
-    step5_data = load_json(step5_path)
-    print(f"共有 {len(step5_data)} 条数据")
-    
-    # 提取id和final_best_joke
-    results = extract_id_and_joke(step5_data)
-    
-    # 保存为TSV文件
-    print(f"保存TSV文件到: {output_path}")
-    save_tsv(results, output_path)
-    
-    print(f"\n处理完成！")
-    print(f"已提取 {len(results)} 条数据")
-    print(f"输出文件: {output_path}")
 
-if __name__ == '__main__':
+def main():
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    parser = argparse.ArgumentParser(
+        description="将 step5_final_results.json 导出为 SemEval-2026 Task 1 提交 TSV"
+    )
+    parser.add_argument(
+        "--input",
+        default=os.path.join(base_dir, "output", "step5_final_results.json"),
+        help="step5 最终结果 JSON 文件路径",
+    )
+    parser.add_argument(
+        "--output",
+        default=os.path.join(base_dir, "output", "step5_submit.tsv"),
+        help="输出提交 TSV 文件路径",
+    )
+    args = parser.parse_args()
+
+    print(f"读取 step5_final_results.json: {args.input}")
+    step5_data = load_json(args.input)
+    print(f"共有 {len(step5_data)} 条数据")
+
+    results = extract_id_and_joke(step5_data)
+
+    print(f"保存 TSV 文件到: {args.output}")
+    save_tsv(results, args.output)
+    print(f"\n处理完成！已提取 {len(results)} 条数据，输出文件: {args.output}")
+
+
+if __name__ == "__main__":
     main()
