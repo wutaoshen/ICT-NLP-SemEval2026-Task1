@@ -3,7 +3,7 @@
 
 功能：
 1. 统计 final_best_joke_model 字段中各个模型名称出现的频次
-2. 统计 final_best_from_gpt 字段的 true/false 分布
+2. 统计 used_gpt_arbitration 字段（是否触发 GPT 外部仲裁）的分布
 3. 统计各模型在不同 input_type 下的表现
 4. 统计各模型在不同 word_type 下的表现
 """
